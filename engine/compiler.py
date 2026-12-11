@@ -17,11 +17,14 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, Overwrite, interrupt
+from langgraph.runtime import Runtime
+from langgraph.types import Command, Overwrite, RetryPolicy, default_retry_on, interrupt
 from typing_extensions import TypedDict
 
 from .conditions import evaluate_condition, validate_condition
+from .diagnostics import Redactor, error_details, upstream_status
 from .models import stream_agent
+from .pi_node import run_pi
 from .registry import Registry
 from .schemas import STATE_TYPES, EdgeDef, NodeDef, ResumeRequest, WorkflowDef
 
@@ -84,6 +87,9 @@ def _approval(workflow: WorkflowDef, node: NodeDef):
     def review(state):
         if state.get("hitl_rejected"):
             return {}
+        review_fields = hitl.editable_fields
+        if node.type == "pi" and hitl.mode == "after":
+            review_fields = list(dict.fromkeys([*review_fields, node.output_key]))
         decision = ResumeRequest.model_validate(interrupt({
             "workflow_id": workflow.id,
             "node_id": node.id,
@@ -91,7 +97,7 @@ def _approval(workflow: WorkflowDef, node: NodeDef):
             "title": hitl.title,
             "description": hitl.description,
             "editable_fields": hitl.editable_fields,
-            "current_values": {key: state.get(key) for key in hitl.editable_fields},
+            "current_values": {key: state.get(key) for key in review_fields},
         }))
         if decision.action == "reject":
             return {"hitl_rejected": True}
@@ -117,31 +123,68 @@ async def _invoke(function, *args):
     return await result if inspect.isawaitable(result) else result
 
 
-def _agent_executor(registry: Registry, workflow: WorkflowDef, node: NodeDef):
+def _validate_template(template, workflow, node):
+    for _, field, fmt, _ in Formatter().parse(template):
+        if field is not None and (field not in workflow.state or "{" in fmt or "}" in fmt):
+            raise ValueError(f"{workflow.id}.{node.id}: invalid prompt field {field!r}")
+
+
+class PromptSchemaError(ValueError):
+    """Agent template or output does not match its declared schema."""
+
+
+class _RedactedError(Exception):
+    """Carry sanitized text across LangGraph's retry and checkpoint boundary."""
+
+    def __init__(self, message, retryable):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _retryable(exc):
+    if isinstance(exc, _RedactedError):
+        return exc.retryable
+    if isinstance(exc, (GraphBubbleUp, ValueError)):
+        return False
+    status = upstream_status(exc)
+    if status is not None:
+        return status in (408, 429) or 500 <= status < 600
+    return isinstance(exc, (TimeoutError, ConnectionError)) or default_retry_on(exc)
+
+
+def _agent_executor(registry: Registry, workflow: WorkflowDef, node: NodeDef, redact):
     template = registry.agents.get(node.agent_ref)
     model = registry.models[node.model or (template.model if template else "default")]
     system = node.system_prompt if node.system_prompt is not None else (template.system_prompt if template else "")
     names = node.tools if node.tools is not None else (template.tools if template else [])
     tools = {name: registry.tools[name] for name in names}
     output_format = node.output_format or (template.output_format if template else "text")
-    for _, field, fmt, _ in Formatter().parse(node.input_template):
-        if field is not None and (field not in workflow.state or "{" in fmt or "}" in fmt):
-            raise ValueError(f"{workflow.id}.{node.id}: invalid prompt field {field!r}")
+    _validate_template(node.input_template, workflow, node)
 
-    async def generate(state, emit):
+    async def generate(state, emit, on_step):
+        try:
+            prompt = node.input_template.format_map(state)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise PromptSchemaError(str(exc)) from exc
         parts = []
+        push_token = redact.tokens(lambda token: emit("node_token", token=token))
         async for token in stream_agent(
-            model=model, system_prompt=system, prompt=node.input_template.format_map(state),
+            model=model, system_prompt=system, prompt=prompt,
             tools=tools, state=state, node_id=node.id, output_format=output_format, registry=registry,
+            on_step=on_step, emit=emit,
         ):
             parts.append(token)
-            emit("node_token", token=token)
+            push_token(token)
+        push_token(final=True)
         output = "".join(parts)
-        if output_format == "json":
-            output = json.loads(output)
-            if not isinstance(output, (dict, list)):
-                raise ValueError("JSON agent output must be an object or an array")
-        return {node.output_key: output}
+        try:
+            if output_format == "json":
+                output = json.loads(output)
+                if not isinstance(output, (dict, list)):
+                    raise ValueError("JSON agent output must be an object or an array")
+            return workflow.validate_patch({node.output_key: output})
+        except ValueError as exc:
+            raise PromptSchemaError(str(exc)) from exc
 
     return generate
 
@@ -149,6 +192,7 @@ def _agent_executor(registry: Registry, workflow: WorkflowDef, node: NodeDef):
 class Compiler:
     def __init__(self, registry: Registry):
         self.registry = registry
+        self.redact = Redactor(registry)
 
     def initial_state(self, workflow_id: str, inputs: dict) -> dict:
         return self.registry.workflows[workflow_id].initial_state(inputs)
@@ -167,7 +211,10 @@ class Compiler:
                     validate_condition(route.when, workflow.state.keys() | {"hitl_rejected"})
 
         for node in workflow.nodes:
-            graph.add_node(node.id, self._body(workflow, node))
+            retry = node.retry
+            policy = RetryPolicy(initial_interval=retry.backoff_s, max_attempts=retry.max_attempts,
+                                 jitter=False, retry_on=_retryable) if retry and retry.max_attempts > 1 else None
+            graph.add_node(node.id, self._body(workflow, node), retry_policy=policy)
             last = node.id
             if node.hitl:
                 before = node.hitl.mode == "before"
@@ -190,23 +237,31 @@ class Compiler:
 
     def _body(self, workflow: WorkflowDef, node: NodeDef):
         child = self.compile(node.workflow_ref) if node.type == "subgraph" else None
-        generate = _agent_executor(self.registry, workflow, node) if node.type == "agent" else None
+        generate = _agent_executor(self.registry, workflow, node, self.redact) if node.type == "agent" else None
         handler = self.registry.handler(workflow.id, node.handler) if node.type == "python" else None
+        if node.type == "pi":
+            _validate_template(node.workspace, workflow, node)
+            _validate_template(node.input_template, workflow, node)
 
-        async def execute(state, config: RunnableConfig):
+        async def execute(state, config: RunnableConfig, runtime: Runtime):
             # A sibling gate may have scheduled this task before another gate
             # vetoed the superstep. Never enter the handler after that veto.
             if state.get("hitl_rejected"):
                 return {}
             writer = get_stream_writer()
+            execution = getattr(runtime, "execution_info", None)
+            attempt = execution.node_attempt if execution else 1
 
             def emit(event, **fields):
                 writer({"type": event, "workflow_id": workflow.id, "node_id": node.id,
-                        "timestamp": datetime.now(timezone.utc).isoformat(), **fields})
+                        "timestamp": datetime.now(timezone.utc).isoformat(), "attempt": attempt, **fields})
+
+            def on_step(trace):
+                emit("step_trace", trace={key: self.redact(value) for key, value in vars(trace).items()})
 
             values = _public_state(workflow, state)
             started = time.perf_counter()
-            emit("node_start", input_snapshot=deepcopy(values))
+            emit("node_start", input_snapshot=self.redact(values))
             try:
                 if child is not None:
                     inputs = {dst: values[src] for src, dst in node.input_mapping.items()}
@@ -216,7 +271,11 @@ class Compiler:
                     if child_state.get("hitl_rejected"):
                         update["hitl_rejected"] = True
                 elif generate is not None:
-                    update = workflow.validate_patch(await generate(values, emit))
+                    update = await generate(values, emit, on_step)
+                elif node.type == "pi":
+                    result = await run_pi(self.registry, node, node.input_template.format_map(values),
+                                          node.workspace.format_map(values), on_step)
+                    update = workflow.validate_patch({node.output_key: result})
                 else:
                     ctx = RuntimeContext(self.registry, workflow.id, node.id, config)
                     update = await _invoke(handler, values, ctx)
@@ -227,10 +286,23 @@ class Compiler:
                 # Native child interrupts must reach the parent Pregel loop.
                 raise
             except Exception as exc:
-                emit("node_error", error=str(exc), traceback=traceback.format_exc(),
-                     input_snapshot=_public_state(workflow, state), duration_ms=round((time.perf_counter() - started) * 1000))
+                category = {"agent": "model_provider", "python": "tool_execution", "pi": "pi_execution",
+                            "subgraph": "orchestration"}[node.type]
+                if isinstance(exc, PromptSchemaError):
+                    category = "prompt_schema"
+                retryable = bool(node.retry and _retryable(exc))
+                retry = retryable and attempt < node.retry.max_attempts
+                error = str(exc) or type(exc).__name__
+                safe_error = self.redact(error)
+                emit("node_retry" if retry else "node_error", error=safe_error,
+                     failure=self.redact(error_details(exc, category)), traceback=self.redact(traceback.format_exc()),
+                     input_snapshot=self.redact(values),
+                     duration_ms=round((time.perf_counter() - started) * 1000))
+                if safe_error != error:
+                    raise _RedactedError(safe_error, retryable) from None
                 raise
-            emit("node_end", output=update, output_snapshot=update,
+            public = self.redact(update)
+            emit("node_end", output=public, output_snapshot=public,
                  duration_ms=round((time.perf_counter() - started) * 1000))
             return update
 
@@ -269,7 +341,7 @@ class Compiler:
             else:
                 possible.update(entries[r.to or r.default] for r in edge.routes)
 
-        async def select(state, config):
+        async def choose(state, config):
             if state.get("hitl_rejected"):
                 return [END], {}
             targets, increments = [], {}
@@ -288,6 +360,21 @@ class Compiler:
                     increments[key] = count
                 targets.append(entries[dest])
             return targets or [END], increments
+
+        async def select(state, config):
+            try:
+                return await choose(state, config)
+            except GraphBubbleUp:
+                raise
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                safe_error = self.redact(error)
+                get_stream_writer()({"type": "route_error", "workflow_id": workflow.id, "node_id": node.id,
+                                     "failure": self.redact(error_details(exc, "orchestration")),
+                                     "error": safe_error, "traceback": self.redact(traceback.format_exc())})
+                if safe_error != error:
+                    raise _RedactedError(safe_error, False) from None
+                raise
 
         if any(_has_limit(edge) for edge in edges):
             async def dispatch(state, config: RunnableConfig):

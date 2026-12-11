@@ -4,13 +4,17 @@ import inspect
 import json
 import os
 import re
+import time
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, convert_to_openai_messages
 from langchain_core.tools import StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphBubbleUp
 
 from engine.datasources import tool_datasources
 from engine.env import environment
+from .diagnostics import Redactor, StepTrace
 
 
 class MockChatModel:
@@ -70,48 +74,98 @@ def _tool(name, function):
     )
 
 
-async def stream_agent(*, model, system_prompt, prompt, tools, state, node_id, registry, output_format="text"):
+async def stream_agent(*, model, system_prompt, prompt, tools, state, node_id, registry, output_format="text",
+                       on_step=None, emit=None):
     key = model.api_key
-    if hasattr(key, "get_secret_value"):
-        key = key.get_secret_value()
     settings = environment(registry.root)
     testing = settings.get("WORKFLOW_TEST_MODE") == "1" or "PYTEST_CURRENT_TEST" in os.environ
-    if model.provider == "mock" or settings.get("WORKFLOW_MOCK_LLM") == "1" or (testing and not key):
-        async for token in MockChatModel().stream(state, node_id, prompt, output_format):
-            yield token
-        return
-    if not key:
-        raise ValueError("请配置模型 API Key，或设置 WORKFLOW_MOCK_LLM=1 使用离线模式。")
-    client = ChatOpenAI(model=model.model, base_url=model.base_url, api_key=key,
-                        temperature=model.temperature, streaming=True)
+    mock = model.provider == "mock" or settings.get("WORKFLOW_MOCK_LLM") == "1" or (testing and not key)
+    redact = Redactor(registry)
     bound = {name: _tool(name, fn) for name, fn in tools.items()}
-    runnable = client.bind_tools(list(bound.values())) if bound else client
+    tools_schema = [convert_to_openai_tool(tool) for tool in bound.values()]
     if output_format == "json":
         system_prompt += "\nReturn a valid JSON object or array without Markdown fences or other text."
     messages = [SystemMessage(content=system_prompt), HumanMessage(content=prompt)]
-    for _ in range(9):
-        response = None
-        pieces = []
-        async for chunk in runnable.astream(messages):
-            response = chunk if response is None else response + chunk
-            piece = _text(chunk.content)
-            if piece:
-                if bound:
+    runnable = None
+    for index in range(1, 10):
+        trace = StepTrace(index, system_prompt, convert_to_openai_messages(messages), tools_schema)
+        started = time.perf_counter()
+        try:
+            if mock:
+                pieces = []
+                async for token in MockChatModel().stream(state, node_id, prompt, output_format):
+                    pieces.append(token)
+                    yield token
+                trace.model_output = "".join(pieces)
+                return
+            if runnable is None:
+                if not key:
+                    raise ValueError("请配置模型 API Key，或设置 WORKFLOW_MOCK_LLM=1 使用离线模式。")
+                client = ChatOpenAI(model=model.model, base_url=model.base_url, api_key=key,
+                                    temperature=model.temperature, streaming=True, max_retries=0)
+                runnable = client.bind_tools(list(bound.values())) if bound else client
+            response = None
+            pieces = []
+            async for chunk in runnable.astream(messages):
+                response = chunk if response is None else response + chunk
+                piece = _text(chunk.content)
+                if piece:
                     pieces.append(piece)
-                else:
-                    yield piece
-        if response is None:
-            raise ValueError("模型返回空响应。")
-        if not response.tool_calls:
-            for piece in pieces:
-                yield piece
-            return
-        messages.append(response)
-        with tool_datasources(registry):
-            for call in response.tool_calls:
-                if call["name"] not in bound:
-                    raise ValueError(f"模型请求了未绑定的工具 {call['name']!r}")
-                result = await bound[call["name"]].ainvoke(call["args"])
-                content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
-                messages.append(ToolMessage(content=content, tool_call_id=call["id"]))
-    raise ValueError("模型超过工具调用轮数上限。")
+                    if not bound:
+                        yield piece
+            if response is None:
+                raise ValueError("模型返回空响应。")
+            trace.model_output = "".join(pieces)
+            if not response.tool_calls:
+                if bound:
+                    for piece in pieces:
+                        yield piece
+                return
+            trace.model_output = {"content": response.content, "tool_calls": response.tool_calls}
+            messages.append(response)
+            with tool_datasources(registry):
+                for call in response.tool_calls:
+                    result = await _call_tool(bound, call, index, redact, emit)
+                    trace.tool_results.append(result)
+                    if result["error"]:
+                        trace.status = "error"
+                        trace.error_type = result["error_type"]
+                        trace.error_message = result["error"]
+                    messages.append(ToolMessage(content=result["error"] or result["result"],
+                                                tool_call_id=call["id"] or ""))
+            if index == 9:
+                raise ValueError("模型超过工具调用轮数上限。")
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            if trace.model_output is None and not mock and runnable is not None:
+                trace.model_output = "".join(pieces)
+            trace.status, trace.error_type = "error", type(exc).__name__
+            trace.error_message = str(exc) or trace.error_type
+            raise
+        finally:
+            trace.execution_ms = round((time.perf_counter() - started) * 1000)
+            if on_step:
+                on_step(StepTrace(**{key: redact(value) for key, value in vars(trace).items()}))
+
+
+async def _call_tool(bound, call, index, redact, emit):
+    result = dict(step_index=index, tool_name=call["name"], args=call["args"],
+                  result=None, error=None, duration_ms=None, error_type=None)
+    if emit:
+        emit("tool_call", phase="start", **{key: redact(value) for key, value in result.items()})
+    started = time.perf_counter()
+    try:
+        if call["name"] not in bound:
+            raise ValueError(f"模型请求了未绑定的工具 {call['name']!r}")
+        value = await bound[call["name"]].ainvoke(call["args"])
+        result["result"] = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    except GraphBubbleUp:
+        raise
+    except Exception as exc:
+        result["error_type"] = type(exc).__name__
+        result["error"] = redact(str(exc) or result["error_type"])
+    result["duration_ms"] = round((time.perf_counter() - started) * 1000)
+    if emit:
+        emit("tool_call", phase="end", **{key: redact(value) for key, value in result.items()})
+    return result

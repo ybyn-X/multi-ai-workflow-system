@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]*$")]
 OutputFormat = Literal["text", "json"]
+RunSource = Literal["web", "mcp", "api"]
 STATE_TYPES = {"str": str, "int": int, "float": float, "bool": bool, "list": list, "dict": dict}
 
 
@@ -87,9 +88,14 @@ class HitlDef(Schema):
     editable_fields: list[str] = Field(default_factory=list)
 
 
+class RetryDef(Schema):
+    max_attempts: int = Field(default=1, ge=1)
+    backoff_s: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+
+
 class NodeDef(Schema):
     id: Identifier
-    type: Literal["agent", "python", "subgraph"]
+    type: Literal["agent", "python", "subgraph", "pi"]
     name: str = ""
     hitl: HitlDef | None = None
     agent_ref: str | None = None
@@ -103,18 +109,24 @@ class NodeDef(Schema):
     workflow_ref: str | None = None
     input_mapping: dict[str, str] = Field(default_factory=dict)
     output_mapping: dict[str, str] = Field(default_factory=dict)
+    retry: RetryDef | None = None
+    workspace: str = "."
+    timeout_s: int = Field(default=180, ge=1)
+    extra_args: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_node(self):
         fields = {
-            "python": {"handler"},
+            "python": {"handler", "retry"},
             "subgraph": {"workflow_ref", "input_mapping", "output_mapping"},
-            "agent": {"agent_ref", "model", "system_prompt", "tools", "input_template", "output_key", "output_format"},
+            "agent": {"agent_ref", "model", "system_prompt", "tools", "input_template", "output_key", "output_format", "retry"},
+            "pi": {"workspace", "input_template", "timeout_s", "extra_args", "output_key", "retry"},
         }
         unknown = self.model_fields_set - {"id", "type", "name", "hitl"} - fields[self.type]
         if unknown:
             raise ValueError(f"{self.id}: invalid {self.type} node fields {sorted(unknown)}")
-        required = {"python": ["handler"], "subgraph": ["workflow_ref"], "agent": ["input_template", "output_key"]}
+        required = {"python": ["handler"], "subgraph": ["workflow_ref"],
+                    "agent": ["input_template", "output_key"], "pi": ["input_template", "output_key"]}
         if any(not getattr(self, field) for field in required[self.type]):
             raise ValueError(f"{self.id}: {self.type} node needs {', '.join(required[self.type])}")
         return self
@@ -161,6 +173,7 @@ class WorkflowDef(Schema):
     name: str
     description: str = ""
     version: str = "1.0.0"
+    output_field: str = "final_report"
     input_fields: list[FieldDef]
     state: dict[str, StateFieldDef]
     nodes: list[NodeDef] = Field(min_length=1)
@@ -226,6 +239,14 @@ class WorkflowDef(Schema):
 class RunCreate(Schema):
     workflow_id: str
     inputs: dict[str, Any] = Field(default_factory=dict)
+    session_id: str | None = None
+    source: RunSource | None = None
+
+
+class SessionCreate(Schema):
+    workflow_id: str
+    title: str | None = None
+    source: RunSource = "api"
 
 
 class ResumeRequest(Schema):

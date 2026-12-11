@@ -195,7 +195,7 @@ class Registry:
                     model = node.model or (template.model if template else "default")
                     tools = node.tools if node.tools is not None else (template.tools if template else [])
                     self._agent_assets(where, model, tools)
-                else:
+                elif node.type == "subgraph":
                     child = self.workflows.get(node.workflow_ref)
                     if child is None:
                         raise ValueError(f"{where}: unknown workflow {node.workflow_ref!r}")

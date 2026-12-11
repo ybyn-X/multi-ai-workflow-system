@@ -1,0 +1,54 @@
+id: code_assistant
+name: 代码助手
+description: 在指定工作区执行代码或文件任务，审阅改动后生成报告。
+version: "1.0.0"
+
+input_fields:
+  - name: task
+    label: 修改任务
+    type: textarea
+    required: true
+  - name: workspace
+    label: 工作目录
+    default: "."
+
+state:
+  task: {type: str}
+  workspace: {type: str, default: "."}
+  plan: {type: str}
+  pi_result: {type: dict}
+  final_report: {type: str}
+
+entry_point: plan_task
+nodes:
+  - id: plan_task
+    name: 拆解任务
+    type: agent
+    system_prompt: 分析用户的代码或文件修改任务，给出可执行的步骤和验证方法。
+    input_template: "用户任务：{task}"
+    output_key: plan
+  - id: run_pi
+    name: 执行本地任务
+    type: pi
+    workspace: "{workspace}"
+    input_template: |
+      按用户需求在当前工作区完成任务并验证改动。
+      用户需求：{task}
+      执行计划：{plan}
+    output_key: pi_result
+    hitl:
+      mode: after
+      title: 审阅 Pi 工作区改动
+      description: 请检查文件清单和 Diff，再决定是否生成报告。
+  - id: format_summary
+    name: 汇总改动
+    type: python
+    handler: shared.format_pi_report
+
+edges:
+  - from: plan_task
+    to: run_pi
+  - from: run_pi
+    to: format_summary
+  - from: format_summary
+    to: __end__
