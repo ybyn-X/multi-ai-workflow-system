@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from langgraph.types import Command
 
 from .checkpointer import fork_checkpoint, open_checkpointer
 from .compiler import Compiler, logical_node
+from .diagnostics import diagnose
 from .env import environment
 from .journal import Journal, encode, now
 from .registry import Registry
@@ -63,6 +65,7 @@ class Runner:
 
     def reload(self):
         candidate = Generation(self.root, self.saver)
+        self.journal.redactor = candidate.compiler.redact
         self.current = candidate
         self.generations[candidate.revision] = candidate
         return {"reloaded": sorted(candidate.graphs), "errors": []}
@@ -82,12 +85,30 @@ class Runner:
     def checkpoints(self, run_id):
         return self.journal.checkpoints(run_id)
 
-    def _record(self, run_id, changes=None, event=None, step=None):
-        self.journal.record(run_id, changes, event, step)
+    def create_session(self, request):
+        workflow = self.registry.workflows[request.workflow_id]
+        title = self.current.compiler.redact((request.title or "").strip() or workflow.name)
+        return self.journal.create_session(str(uuid4()), workflow.id, title, request.source)
+
+    def session(self, session_id):
+        session = self.journal.session(session_id)
+        turns = [{**self.journal.summary(run), "inputs": run["inputs"], "output": run.get("output")}
+                 for run in self.journal.turns(session_id)]
+        return {**session, "turns": turns}
+
+    def diagnostics(self, run_id, checkpoint_id, node_id=None):
+        step = self.journal.checkpoint(run_id, checkpoint_id, node_id)
+        if not step.get("node_type") and (workflow := self.registry.workflows.get(step["workflow_id"])):
+            step["node_type"] = next((node.type for node in workflow.nodes if node.id == step["node_id"]), None)
+        return diagnose(run_id, step, self.journal.traces(run_id, checkpoint_id, step["node_id"]))
+
+    def _record(self, run_id, changes=None, event=None, step=None, trace=None):
+        self.journal.record(run_id, changes, event, step, trace)
         self.signal.set()
         self.signal = asyncio.Event()
 
-    def _fail(self, run_id, error):
+    def _fail(self, run_id, error, generation=None):
+        error = (generation or self.current).compiler.redact(error)
         node_id = self.detail(run_id)["current_node"]
         self._record(run_id, {"status": "failed", "error": error, "pending_interrupt": None},
                      ("run_error", {"node_id": node_id, "error": error}))
@@ -97,12 +118,27 @@ class Runner:
         task = asyncio.create_task(self._drive(run, generation, value), name=run_id)
         self.tasks[run_id] = task
         task.add_done_callback(lambda done: self.tasks.pop(run_id, None) if self.tasks.get(run_id) is done else None)
-        return {"run_id": run_id, "workflow_id": run["workflow_id"], "status": "running"}
+        return {key: run[key] for key in ("run_id", "workflow_id", "session_id", "turn_index", "source")} | {
+            "status": "running"}
 
-    async def create(self, workflow_id, inputs):
+    async def create(self, workflow_id, inputs, session_id=None, source=None):
         generation = self.current
+        workflow = generation.registry.workflows[workflow_id]
+        session_id = session_id or None
         state = generation.compiler.initial_state(workflow_id, inputs)
-        run = self.journal.insert(str(uuid4()), workflow_id, generation.revision, inputs, state)
+        if session_id:
+            session = self.journal.session(session_id)
+            if session["workflow_id"] != workflow_id:
+                raise RunConflict("会话与所选工作流不匹配。")
+            source = source or session["source"]
+            history = workflow.state.get("history")
+            if history and history.type == "list":
+                state["history"] = [dict(turn=run["turn_index"], inputs=run["inputs"], output=run["output"])
+                                    for run in self.journal.turns(session_id, completed_only=True)]
+        redact = generation.compiler.redact
+        run = self.journal.insert(str(uuid4()), workflow_id, generation.revision, redact(inputs), redact(state),
+                                  session_id=session_id, source=source or "api")
+        self._record(run["run_id"], event=("run_started", self.journal.summary(run)))
         return self._launch(run, generation, state)
 
     async def resume(self, run_id, request):
@@ -122,7 +158,7 @@ class Runner:
         if step:
             step["status"] = ("rejected" if request.action == "reject" else
                               "completed" if pending.get("mode") == "after" else "running")
-        audit = {"node_id": pending["node_id"], "workflow_id": workflow.id, **decision}
+        audit = {"node_id": pending["node_id"], "workflow_id": workflow.id, **generation.compiler.redact(decision)}
         self._record(run_id, {"status": "running", "pending_interrupt": None}, ("approval_decision", audit), step)
         reply = {pending["interrupt_id"]: decision} if "interrupt_id" in pending else decision
         if request.action == "reject" and pending.get("parallel_interrupt_ids"):
@@ -138,7 +174,9 @@ class Runner:
         target = str(uuid4())
         await fork_checkpoint(self.saver, run_id, target, step["namespace"], request.checkpoint_id, overrides)
         origin = {"source_run_id": run_id, "resumed_from_checkpoint": request.checkpoint_id}
-        run = self.journal.insert(target, source["workflow_id"], generation.revision, source["inputs"], {}, origin)
+        run = self.journal.insert(target, source["workflow_id"], generation.revision, source["inputs"], {}, origin,
+                                  session_id=source["session_id"], source=source["source"])
+        self._record(run["run_id"], event=("run_started", self.journal.summary(run)))
         return {**self._launch(run, generation, None), **origin}
 
     async def wait(self, run_id):
@@ -147,21 +185,47 @@ class Runner:
         return self.detail(run_id)
 
     async def events(self, run_id, after=0):
-        self.detail(run_id)
+        legacy_tokens = {}
+        if run_id is not None:
+            self.detail(run_id)
+            legacy_tokens = self.journal.legacy_tokens(run_id)
         while True:
             signal = self.signal
             rows = self.journal.events(run_id, after)
             for row in rows:
                 after = row["id"]
+                if after in legacy_tokens:
+                    row["data"]["token"] = legacy_tokens[after]
                 yield row
             if rows:
                 continue
-            if self.detail(run_id)["status"] != "running":
+            if run_id is not None and self.detail(run_id)["status"] != "running":
                 return
             try:
                 await asyncio.wait_for(signal.wait(), timeout=12)
             except TimeoutError:
                 yield None
+
+    async def panorama(self):
+        cursor = self.journal.event_cursor()
+        recent = self.journal.panorama_runs()
+        node_fields = ("node_id", "workflow_id", "namespace", "checkpoint_id", "status", "error")
+        for run in recent:
+            latest = {(step["namespace"], step["node_id"]): step for step in self.checkpoints(run["run_id"])}
+            run["nodes"] = [{key: step[key] for key in node_fields} for step in latest.values()]
+        yield {"id": cursor, "type": "snapshot", "data": {"runs": recent, "sessions": self.journal.sessions(active=True)}}
+        kinds = {"run_started", "node_start", "node_end", "node_error", "node_retry", "route_error", "interrupt",
+                 "approval_decision", "run_completed", "run_error", "tool_call"}
+        async for event in self.events(None, cursor):
+            if event is None:
+                yield None
+            elif event["type"] in kinds:
+                data = event["data"]
+                run = self.detail(data["run_id"])
+                yield {**event, "data": {**data, "workflow_id": run["workflow_id"],
+                                         "node_workflow_id": data.get("workflow_id"),
+                                         "session_id": run["session_id"], "turn_index": run["turn_index"],
+                                         "source": run["source"]}}
 
     async def _drive(self, run, generation, value):
         run_id, workflow_id = run["run_id"], run["workflow_id"]
@@ -181,6 +245,9 @@ class Runner:
             state = trace.public_state(workflow_id, snapshot.values)
             if snapshot.interrupts:
                 pending = {**snapshot.interrupts[0].value, "interrupt_id": snapshot.interrupts[0].id}
+                pending["current_values"] = generation.compiler.redact(pending["current_values"])
+                for key in ("title", "description"):
+                    pending[key] = generation.compiler.redact(pending[key])
                 if len(snapshot.interrupts) > 1:
                     pending["parallel_interrupt_ids"] = [item.id for item in snapshot.interrupts]
                 trace.interrupted(pending)
@@ -192,10 +259,16 @@ class Runner:
                     for step in self.checkpoints(run_id):
                         if step["status"] in {"running", "waiting_approval"}:
                             self._record(run_id, step={**step, "status": "rejected"})
-                self._record(run_id, dict(state=state, status=status, current_node=None, pending_interrupt=None),
-                             ("run_completed", {"status": status, "final_state": state}))
+                field = generation.registry.workflows[workflow_id].output_field
+                value = generation.compiler.redact(snapshot.values.get(field))
+                output = (value if isinstance(value, str) else encode(value)) if value is not None else ""
+                if status != "completed":
+                    output = None
+                self._record(run_id, dict(state=state, status=status, current_node=None, pending_interrupt=None,
+                                          output=output),
+                             ("run_completed", {"status": status, "final_state": state, "output": output}))
         except Exception as exc:
-            self._fail(run_id, str(exc) or type(exc).__name__)
+            self._fail(run_id, str(exc) or type(exc).__name__, generation)
 
 
 class ExecutionTrace:
@@ -206,11 +279,13 @@ class ExecutionTrace:
         self.run_id = run_id
         self.workflow_id = workflow_id
         self.generation = generation
+        self.step_counts = {}
         self.open_steps = {(s["namespace"], s["node_id"]): s for s in runner.checkpoints(run_id)
                            if s["status"] in {"running", "waiting_approval"}}
 
     def public_state(self, workflow_id, state):
-        return {k: v for k, v in state.items() if k in self.generation.registry.workflows[workflow_id].state}
+        return self.generation.compiler.redact({k: v for k, v in state.items()
+                                               if k in self.generation.registry.workflows[workflow_id].state})
 
     def checkpoint(self, namespace, data):
         config = data["config"]["configurable"]
@@ -221,9 +296,10 @@ class ExecutionTrace:
             self.runner._record(self.run_id, {"state": state})
         if data["values"].get("hitl_rejected"):
             return
+        nodes = {node.id: node.type for node in workflow.nodes}
         for name in data["next"]:
             node = logical_node(name)
-            if node not in {n.id for n in workflow.nodes} or name.startswith(("__route__", "__review_after__")):
+            if node not in nodes or name.startswith(("__route__", "__review_after__")):
                 continue
             key = namespace, node
             existing = self.open_steps.get(key)
@@ -232,8 +308,9 @@ class ExecutionTrace:
                 continue
             parent = (data.get("parent_config") or {}).get("configurable", {})
             step = dict(checkpoint_id=config["checkpoint_id"], parent_id=parent.get("checkpoint_id"),
-                        node_id=node, workflow_id=workflow.id, namespace=namespace, status="running",
-                        started_at=now(), duration_ms=None, input_snapshot=state, output_snapshot={}, error=None)
+                        node_id=node, node_type=nodes[node], workflow_id=workflow.id, namespace=namespace, status="running",
+                        started_at=data.get("created_at") or now(), duration_ms=None,
+                        input_snapshot=state, output_snapshot={}, error=None)
             self.open_steps[key] = step
             self.runner._record(self.run_id, step=step)
 
@@ -251,20 +328,44 @@ class ExecutionTrace:
         node = payload["node_id"]
         key = namespace, node
         step = self.open_steps.get(key)
+        if kind == "route_error":
+            step = next((s for s in reversed(self.runner.checkpoints(self.run_id))
+                         if s["namespace"] == namespace and s["node_id"] == node), None)
+        if kind == "step_trace":
+            if step:
+                trace = payload["trace"]
+                checkpoint_id = step["checkpoint_id"]
+                count_key = checkpoint_id, node
+                if count_key not in self.step_counts:
+                    self.step_counts[count_key] = len(self.runner.journal.traces(self.run_id, checkpoint_id, node))
+                self.step_counts[count_key] += 1
+                trace = {**trace, "checkpoint_id": checkpoint_id, "node_id": node,
+                         "attempt": payload["attempt"], "step_index": self.step_counts[count_key]}
+                if trace["step_index"] == 1 and "execution_started_at" in step:
+                    queue = datetime.fromisoformat(step["execution_started_at"]) - datetime.fromisoformat(step["started_at"])
+                    trace["queue_ms"] = max(0, round(queue.total_seconds() * 1000))
+                self.runner._record(self.run_id, trace=trace)
+            return
         info = {k: v for k, v in payload.items() if k != "type"}
         info["namespace"] = namespace
         if step:
             info["checkpoint_id"] = step["checkpoint_id"]
         changes = {"current_node": node} if kind == "node_start" else None
         if kind == "node_start" and step:
-            step.update(status="running", input_snapshot=payload["input_snapshot"])
-        if kind in {"node_end", "node_error"} and step:
+            step.update(status="running", input_snapshot=payload["input_snapshot"],
+                        execution_started_at=payload["timestamp"])
+        if kind in {"node_end", "node_error", "route_error"} and step:
             output = payload.get("output_snapshot", payload.get("output", {}))
             info["output"] = output
-            step.update(status="failed" if kind == "node_error" else "completed", output_snapshot=output,
-                        duration_ms=payload.get("duration_ms"), error=payload.get("traceback") or payload.get("error"))
-            self.open_steps.pop(key)
-        self.runner._record(self.run_id, changes, (kind, info), step if kind != "node_token" else None)
+            step.update(status="completed" if kind == "node_end" else "failed",
+                        output_snapshot=step["output_snapshot"] if kind == "route_error" else output,
+                        duration_ms=payload.get("duration_ms", step["duration_ms"]),
+                        error=payload.get("traceback") or payload.get("error"), failure=payload.get("failure"))
+            if kind == "node_end" and (error := output.get("sql_error")):
+                step["failure"] = {"category": "tool_execution", "error_message": error}
+            self.open_steps.pop(key, None)
+        self.runner._record(self.run_id, changes, (kind, info), step if kind in {
+            "node_start", "node_end", "node_error", "route_error"} else None)
 
 
 @asynccontextmanager

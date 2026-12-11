@@ -17,6 +17,7 @@ input_fields:
 
 state:
   user_query: { type: str, default: "" }
+  history: { type: list, default: [] }
   datasource: { type: str, default: "sample_ecommerce" }
   parsed_intent: { type: str, default: "" }
   db_schema: { type: str, default: "" }
@@ -36,7 +37,9 @@ nodes:
     type: agent
     model: default
     system_prompt: "将用户的自然语言问数需求提炼为清晰的指标、维度、时间范围与过滤条件。"
-    input_template: "用户问题：{user_query}"
+    input_template: |
+      已完成的历史问答（用于理解本轮追问）：{history}
+      本轮用户问题：{user_query}
     output_key: parsed_intent
 
   - id: schema_inspector
