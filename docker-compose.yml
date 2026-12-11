@@ -1,0 +1,29 @@
+services:
+  backend:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WORKFLOW_MOCK_LLM: ${WORKFLOW_MOCK_LLM:-1}
+    volumes:
+      - workflow-data:/app/data
+      - ./config:/app/config:ro
+      - ./shared:/app/shared:ro
+      - ./workflows:/app/workflows:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/workflows', timeout=4)"]
+      interval: 8s
+      timeout: 5s
+      retries: 8
+  web:
+    build: ./web
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:80"
+volumes:
+  workflow-data:

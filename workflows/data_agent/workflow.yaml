@@ -1,0 +1,105 @@
+id: data_agent
+name: "Data Agent 智能问数链路"
+description: "自然语言问数 -> 自动探测 Schema -> 生成 SQL -> 人工审批/编辑 -> 执行与自修复 -> 生成洞察报告"
+version: "1.0.0"
+
+input_fields:
+  - name: user_query
+    label: "数据问题"
+    type: textarea
+    required: true
+    placeholder: "例如：统计 2026 年 Q3 各商品品类的销售额 Top 5 及订单数"
+  - name: datasource
+    label: "数据源"
+    type: select
+    default: "sample_ecommerce"
+    options: ["sample_ecommerce"]
+
+state:
+  user_query: { type: str, default: "" }
+  datasource: { type: str, default: "sample_ecommerce" }
+  parsed_intent: { type: str, default: "" }
+  db_schema: { type: str, default: "" }
+  generated_sql: { type: str, default: "" }
+  sql_result: { type: list, default: [] }
+  sql_error: { type: str, default: "" }
+  retry_count: { type: int, default: 0 }
+  hitl_rejected: { type: bool, default: false }
+  analysis: { type: str, default: "" }
+  final_report: { type: str, default: "" }
+
+entry_point: intent_parser
+
+nodes:
+  - id: intent_parser
+    name: "意图解析"
+    type: agent
+    model: default
+    system_prompt: "将用户的自然语言问数需求提炼为清晰的指标、维度、时间范围与过滤条件。"
+    input_template: "用户问题：{user_query}"
+    output_key: parsed_intent
+
+  - id: schema_inspector
+    name: "探测数据库 Schema"
+    type: python
+    handler: local.inspect_schema
+
+  - id: sql_generator
+    name: "生成/修正 SQL"
+    type: agent
+    agent_ref: sql_expert
+    input_template: |
+      数据库 Schema：
+      {db_schema}
+
+      用户意图：{parsed_intent}
+      上一次 SQL：{generated_sql}
+      上一次执行错误（如有）：{sql_error}
+    output_key: generated_sql
+
+  - id: sql_executor
+    name: "执行只读 SQL"
+    type: python
+    handler: local.execute_readonly_sql
+    hitl:
+      mode: before
+      title: "SQL 执行前人工审批"
+      description: "请检查即将执行的只读 SQL，可直接编辑后放行，或拒绝终止。"
+      editable_fields:
+        - generated_sql
+
+  - id: insight_analyst
+    name: "数据洞察分析"
+    type: agent
+    agent_ref: insight_analyst
+    input_template: |
+      用户问题：{user_query}
+      执行的 SQL：{generated_sql}
+      查询结果：{sql_result}
+      执行错误（如有）：{sql_error}
+    output_key: analysis
+
+  - id: report_formatter
+    name: "组装 Markdown 报告"
+    type: python
+    handler: shared.format_data_report
+
+edges:
+  - from: intent_parser
+    to: schema_inspector
+  - from: schema_inspector
+    to: sql_generator
+  - from: sql_generator
+    to: sql_executor
+  - from: sql_executor
+    type: conditional
+    routes:
+      - when: "state.hitl_rejected == true"
+        to: "__end__"
+      - when: "state.sql_error != '' and state.retry_count < 3"
+        to: "sql_generator"
+      - default: "insight_analyst"
+  - from: insight_analyst
+    to: report_formatter
+  - from: report_formatter
+    to: "__end__"

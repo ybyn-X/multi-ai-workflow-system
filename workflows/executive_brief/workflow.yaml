@@ -1,0 +1,48 @@
+id: executive_brief
+name: 管理层经营简报
+description: 复用智能问数链路完成取数和审批，再将报告提炼为管理层简报。
+version: "1.0.0"
+input_fields:
+  - name: user_query
+    label: 分析主题
+    type: textarea
+    required: true
+    placeholder: 例如：根据第三季度各品类销售额撰写管理层简报
+  - name: datasource
+    label: 数据源
+    type: select
+    options: [sample_ecommerce]
+    default: sample_ecommerce
+state:
+  user_query: {type: str, default: ""}
+  datasource: {type: str, default: sample_ecommerce}
+  data_report: {type: str, default: ""}
+  hitl_rejected: {type: bool, default: false}
+  final_report: {type: str, default: ""}
+entry_point: run_data_agent
+nodes:
+  - id: run_data_agent
+    name: 智能问数与审批
+    type: subgraph
+    workflow_ref: data_agent
+    input_mapping: {user_query: user_query, datasource: datasource}
+    output_mapping: {final_report: data_report, hitl_rejected: hitl_rejected}
+  - id: polish_brief
+    name: 提炼管理层简报
+    type: agent
+    agent_ref: report_polisher
+    input_template: |
+      分析主题：{user_query}
+
+      数据报告：
+      {data_report}
+    output_key: final_report
+edges:
+  - from: run_data_agent
+    type: conditional
+    routes:
+      - when: state.hitl_rejected == true
+        to: __end__
+      - default: polish_brief
+  - from: polish_brief
+    to: __end__

@@ -1,0 +1,23 @@
+models:
+  default:
+    provider: openai_compatible
+    model: "${DEFAULT_LLM_MODEL:gpt-4o-mini}"
+    base_url: "${DEFAULT_LLM_BASE_URL:https://api.openai.com/v1}"
+    api_key: "${DEFAULT_LLM_API_KEY:}"
+    temperature: 0.2
+  fast:
+    provider: openai_compatible
+    model: "${FAST_LLM_MODEL:gpt-4o-mini}"
+    base_url: "${DEFAULT_LLM_BASE_URL:https://api.openai.com/v1}"
+    api_key: "${DEFAULT_LLM_API_KEY:}"
+    temperature: 0.1
+  reasoning:
+    provider: openai_compatible
+    model: "${REASONING_LLM_MODEL:gpt-4o}"
+    base_url: "${DEFAULT_LLM_BASE_URL:https://api.openai.com/v1}"
+    api_key: "${DEFAULT_LLM_API_KEY:}"
+    temperature: 0.1
+  mock:
+    provider: mock
+    model: mock-llm
+    temperature: 0.0

@@ -1,0 +1,6 @@
+datasources:
+  sample_ecommerce:
+    type: sqlite
+    url: "${SAMPLE_ECOMMERCE_URL:sqlite:///./data/sample_ecommerce.db}"
+    read_only: true
+    description: 内置电商示例库，包含 users、products、orders 三张表

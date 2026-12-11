@@ -1,0 +1,109 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: Inter, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  color: #27263b;
+  background: #f9f9fc;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box }
+body { margin: 0 }
+button, input, select, textarea { font: inherit }
+button { cursor: pointer }
+button:disabled { cursor: default; opacity: .58 }
+button:focus-visible, [tabindex]:focus-visible { outline: 3px solid #9e8cf6; outline-offset: 2px }
+.fp-app { display: grid; grid-template-columns: 240px minmax(0,1fr); height: 100dvh; overflow: hidden }
+.fp-app.nav-collapsed { grid-template-columns: minmax(0,1fr) }
+.nav-collapsed > .fp-sidebar { display: none }
+.fp-sidebar { display: flex; flex-direction: column; min-height: 0; background: #232137; color: #eae9f6; padding: 0 14px }
+.fp-brand { display: flex; align-items: center; gap: 11px; margin: 0 6px; padding: 26px 0 25px; border-bottom: 1px solid #ffffff18 }
+.fp-brand-mark { width: 35px; height: 35px; border-radius: 10px; background: #8271dc; display: grid; place-items: center; color: white }
+.fp-brand strong,.fp-brand small { display: block }
+.fp-brand strong { font-size: 22px; font-weight: 650; letter-spacing: -.85px; line-height: 1.15 }
+.fp-brand small { font-size: 10px; letter-spacing: 1px; color: #b5b2cb; margin-top: 4px }
+.fp-side-icon { padding: 6px; margin-left: auto; color: #aca8c3; border-radius: 6px }
+.fp-side-icon:hover,.fp-side-footer button:hover { background: #ffffff0f; color: white }
+.fp-workflows { padding-top: 27px }
+.fp-side-heading { display: flex; align-items: center; gap: 8px; color: #b7b4c9; margin: 0 9px 12px }
+.fp-side-heading h2 { font-size: 11px; font-weight: 600; letter-spacing: .6px }
+.fp-side-heading span { margin-left: auto; color: #bab6d0; font-size: 11px; font-variant-numeric: tabular-nums }
+.fp-nav-item { display: flex; gap: 10px; width: 100%; text-align: left; align-items: center; padding: 12px 10px; border-radius: 8px; color: #cbc9dc; margin-bottom: 5px }
+.fp-nav-item:hover { background: #ffffff09 }
+.fp-nav-item.active { color: #fff; background: #45405f; box-shadow: inset 2px 0 #ac9bf9 }
+.fp-nav-icon { display: grid; place-items: center; width: 30px; height: 32px; border: 1px solid #ffffff25; border-radius: 7px; color: #c2bbde; flex-shrink: 0 }
+.active .fp-nav-icon { color: #e5ddff; background: #655a8d; border-color: #a794dd40 }
+.fp-nav-label { flex: 1; min-width: 0 }
+.fp-nav-label strong { display: block; font-size: 13px; line-height: 1.5; font-weight: 550; overflow-wrap: anywhere }
+.fp-nav-label small { display: block; color: #b6b1c8; margin-top: 3px; font: 10px/1.4 "Cascadia Code", Consolas, monospace }
+.fp-history { display: flex; flex-direction: column; margin-top: 27px; min-height: 0; flex: 1 }
+.fp-history-scroll { overflow-y: auto; scrollbar-width: thin }
+.fp-history-empty { display: flex; align-items: center; gap: 9px; color: #a6a2ba; font-size: 12px; padding: 13px 10px }
+.fp-history-item { display: block; width: 100%; padding: 10px; border-radius: 6px; text-align: left }
+.fp-history-item:hover,.fp-history-item.selected { background: #ffffff0e }
+.fp-history-item strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500 }
+.fp-history-item small { display: flex; align-items: center; gap: 5px; color: #b7b4c9; font-size: 10px; margin-top: 6px }
+.fp-history-item time { margin-left: auto; font-variant-numeric: tabular-nums }
+.fp-status-dot,.fp-connection i { width: 6px; height: 6px; border-radius: 50%; background: #9693a8; display: inline-block }
+.fp-status-dot.completed,.fp-connection i.online { background: #32a981 }
+.fp-status-dot.waiting_approval { background: #eeb56b }
+.fp-status-dot.running { background: #8badef }
+.fp-status-dot.failed,.fp-status-dot.rejected { background: #ec898e }
+.fp-side-footer { margin-top: 12px; padding: 15px 0 16px; border-top: 1px solid #ffffff18 }
+.fp-side-footer button { display: flex; gap: 10px; align-items: center; width: 100%; color: #dddbea; border-radius: 6px; padding: 8px 10px; font-size: 12px; text-align: left }
+.fp-side-footer button svg:last-child:not(:first-child) { margin-left: auto; color: #a9a4bd }
+.fp-local { display: flex; gap: 8px; align-items: center; margin: 16px 10px 0; color: #a9a4bd; font-size: 10px }
+.fp-main { min-width: 0; min-height: 0; display: flex; flex-direction: column }
+.fp-topbar { height: 57px; flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 0 26px; background: #fff; border-bottom: 1px solid #e5e4ec; color: #807d91; font-size: 12px }
+.fp-topbar strong { color: #39364d; font-weight: 550 }
+.fp-connection { margin-left: auto; display: flex; align-items: center; gap: 7px; font-size: 11px; color: #686578 }
+.fp-connection i.online { box-shadow: 0 0 0 3px #e1f5ed }
+.fp-panes { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0,1fr) 1px var(--graph-width); }
+.fp-center,.fp-debug { min-height: 0; min-width: 0; overflow-y: auto; scrollbar-width: thin; background: #fff }
+.fp-debug { display: flex; flex-direction: column; background: #fbfafc }
+.fp-resize { position: relative; background: #dedce7; z-index: 2; cursor: col-resize; touch-action: none }
+.fp-resize::before { content: ''; position: absolute; inset: 0 -4px }
+.fp-resize:focus-visible,.fp-resize:hover { background: #9686d5 }
+.fp-subgraph-link { display: flex; gap: 7px; align-items: center; background: #f4f1ff; padding: 8px 15px; color: #604db2; font-size: 12px; border-bottom: 1px solid #ded8ef }
+.fp-dialog { position: fixed; margin: auto; max-width: min(500px,94vw); width: 100%; max-height: 85dvh; background: white; border-radius: 14px; padding: 0; box-shadow: 0 18px 90px #15132f45 }
+.fp-dialog::backdrop { background: #19172e65 }
+.fp-dialog-body { padding: 24px 27px }
+.fp-dialog header,.fp-dialog h3,.fp-dialog section div { display: flex; align-items: center; gap: 9px }
+.fp-dialog header svg { color: #6753ce }
+.fp-dialog h2 { font-size: 19px; font-weight: 650 }
+.fp-dialog header button { margin-left: auto; padding: 7px }
+.fp-dialog section { padding-top: 16px; margin-top: 15px; border-top: 1px solid #ebeaf0 }
+.fp-dialog h3 { color: #4e4a60; font-size: 13px; font-weight: 600; margin: 0 0 8px }
+.fp-dialog h3 small { margin-left: auto; color: #838094 }
+.fp-dialog section div { flex-wrap: wrap; gap: 6px }
+.fp-dialog code { background: #f3f0fa; padding: 4px 7px; border-radius: 4px; color: #5d4d94; font-size: 12px; overflow-wrap: anywhere }
+.fp-error,.fp-toast,.fp-loading { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 10px 20px }
+.fp-error { color: #92394c; background: #fff2f3; overflow-wrap: anywhere }
+.fp-error button { margin-left: auto; flex-shrink: 0 }
+.fp-toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); color: white; background: #302d43; border-radius: 8px; z-index: 20; box-shadow: 0 4px 24px #25223928 }
+.fp-loading { padding: 32px }
+.fp-mobile-tabs,.fp-open-nav,.fp-nav-backdrop { display: none }
+@media (max-width: 1200px) and (min-width: 961px) {
+  .fp-app { grid-template-columns: 206px minmax(0,1fr) }
+  .fp-panes { grid-template-columns: minmax(0,1fr) 1px min(var(--graph-width),38vw) }
+}
+@media (max-width: 960px) {
+  .fp-app { grid-template-columns: minmax(0,1fr) }
+  .fp-open-nav { display: inline-flex }
+  .fp-expand-nav { display: none }
+  .fp-sidebar,.nav-collapsed > .fp-sidebar { display: none }
+  .mobile-nav > .fp-sidebar { display: flex; position: fixed; inset: 0 auto 0 0; width: 245px; z-index: 12 }
+  .mobile-nav .fp-nav-backdrop { display: block; position: fixed; inset: 0; background: #15132e68; z-index: 11 }
+  .fp-topbar { padding: 0 16px }
+  .fp-panes { grid-template-columns: minmax(0,1fr) 1px min(var(--graph-width),45vw) }
+}
+@media (max-width: 760px) {
+  .fp-panes { display: flex }
+  .fp-panes > .fp-center,.fp-panes > .fp-debug { width: 100% }
+  .fp-resize,.mobile-run .fp-debug,.mobile-graph .fp-center { display: none }
+  .fp-mobile-tabs { display: flex; padding: 0 16px; gap: 21px; border-bottom: 1px solid #e5e4ec; background: white }
+  .fp-mobile-tabs button { padding: 10px 0; border-bottom: 2px solid transparent; color: #777387; font-size: 12px }
+  .fp-mobile-tabs button[aria-pressed=true] { border-color: #7663ce; color: #5e4baa; font-weight: 600 }
+}

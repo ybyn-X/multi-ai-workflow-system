@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flowplane-workflows"
+version = "1.0.0"
+description = "A local-first console for declarative LangGraph workflows"
+requires-python = ">=3.11"
+dependencies = [
+  "langgraph>=1.1,<2", "langgraph-checkpoint-sqlite>=3,<4",
+  "langchain-core>=1,<2", "langchain-openai>=1,<2",
+  "fastapi>=0.115,<1", "uvicorn>=0.36,<1", "pydantic>=2.10,<3",
+  "PyYAML>=6,<7", "sqlalchemy>=2,<3", "sqlparse>=0.5.2,<1", "aiosqlite>=0.20,<1", "python-dotenv>=1,<2",
+]
+
+[project.optional-dependencies]
+postgres = ["langgraph-checkpoint-postgres>=3,<4", "psycopg[binary,pool]>=3.2,<4"]
+test = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "httpx>=0.27,<1"]
+
+[tool.setuptools.packages.find]
+include = ["engine*", "scripts*", "shared*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
