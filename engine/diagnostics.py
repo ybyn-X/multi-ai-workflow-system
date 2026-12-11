@@ -27,6 +27,21 @@ class StepTrace:
 class Redactor:
     marker = "[REDACTED]"
 
+    # User/provider-controlled payloads. Preserve the journal envelope: e.g. a
+    # password equal to "run" must not rename run_id or break checkpoint lookup.
+    evidence_fields = frozenset("""
+        inputs state output summary error input_snapshot output_snapshot final_state
+        traceback system_prompt messages tools_schema model_output tool_results error_message
+        args result token current_values edits title description comment
+    """.split())
+
+    def evidence(self, record):
+        for key in self.evidence_fields.intersection(record):
+            record[key] = self(record[key])
+        for key in ("pending_interrupt", "failure"):
+            if isinstance(record.get(key), dict):
+                self.evidence(record[key])
+
     def __init__(self, registry):
         secrets = {model.api_key for model in registry.models.values() if model.api_key}
         for datasource in registry.datasources.values():

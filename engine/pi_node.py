@@ -2,10 +2,13 @@
 
 import asyncio
 import json
+import os
+import signal
 import shutil
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from langgraph.errors import GraphBubbleUp
 
@@ -32,22 +35,59 @@ class MockPiRunner:
                      git_diff="diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new\n"), "")
 
 
-async def _capture(command, workspace, timeout, stdin=None):
-    process = await asyncio.create_subprocess_exec(
-        *command, cwd=workspace, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    communication = asyncio.create_task(process.communicate(stdin))
-    try:
-        stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout)
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        with suppress(ProcessLookupError):
-            process.kill()
-        stdout, stderr = await communication
-        if isinstance(exc, TimeoutError):
-            raise _ProcessTimeout(timeout, process.returncode, stdout, stderr) from None
-        raise
-    return process.returncode, stdout, stderr
+async def _capture(command, workspace, timeout, stdin=None, *, env=None, stdout_limit=None):
+    if os.name == "nt":
+        from ._windows_job import job_command, terminate_job
+        group = job_command(command)
+    else:
+        group = nullcontext((command, None))
+
+    async def read(stream, buffer, limit):
+        while chunk := await stream.read(32768):
+            if limit is None:
+                buffer.extend(chunk)
+            elif len(buffer) < limit:
+                buffer.extend(chunk[:limit - len(buffer)])
+
+    with group as (launch, job):
+        process = await asyncio.create_subprocess_exec(
+            *launch, cwd=workspace, env=env, start_new_session=os.name != "nt",
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = bytearray(), bytearray()
+
+        async def write_input():
+            if process.stdin is not None:
+                try:
+                    process.stdin.write(stdin)
+                    await process.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    process.stdin.close()
+
+        communication = asyncio.gather(write_input(), read(process.stdout, stdout, stdout_limit),
+                                       read(process.stderr, stderr, stdout_limit), process.wait())
+        try:
+            await asyncio.wait_for(asyncio.shield(communication), timeout)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if os.name == "nt":
+                # Also stop a launcher cancelled before it joined the job.
+                with suppress(ProcessLookupError):
+                    process.kill()
+                terminate_job(job)
+            else:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            try:
+                await asyncio.wait_for(communication, 1)
+            except TimeoutError:
+                pass
+            if isinstance(exc, TimeoutError):
+                raise _ProcessTimeout(timeout, process.returncode, bytes(stdout), bytes(stderr)) from None
+            raise
+        return process.returncode, bytes(stdout), bytes(stderr)
 
 
 def _command(executable):
@@ -68,48 +108,76 @@ def _command(executable):
     return [str(shim)]
 
 
-async def _git_changes(workspace):
-    git = ["git", "--no-optional-locks"]
-    try:
-        code, root, _ = await _capture([*git, "rev-parse", "--show-toplevel"], workspace, 15)
-    except FileNotFoundError:
-        return [], ""
-    if code:
-        return [], ""
-    root = Path(root.decode("utf-8", errors="replace").strip())
+class _WorkspaceSnapshot:
+    """Compare worktree contents using an isolated Git index and object store."""
 
-    async def git_output(*args, allowed=(0,)):
-        code, output, error = await _capture([*git, *args], root, 15)
-        if code not in allowed:
+    def __init__(self, workspace, temp, git, objects):
+        self.workspace = workspace
+        self.git_command = [git, "--no-optional-locks", "-c", f"core.hooksPath={temp / 'hooks'}"]
+        self.env = {**os.environ, "GIT_INDEX_FILE": str(temp / "index"),
+                    "GIT_OBJECT_DIRECTORY": str(temp / "objects")}
+        info = temp / "objects/info"
+        info.mkdir(parents=True)
+        # Reuse existing blobs while keeping new snapshots out of the real repository.
+        (info / "alternates").write_bytes(objects + b"\n")
+
+    async def git(self, *args, env=None, stdin=None, limit=None):
+        code, output, error = await _capture(
+            [*self.git_command, *args], self.workspace, 60, stdin, env=env, stdout_limit=limit,
+        )
+        if code:
             raise RuntimeError(error.decode("utf-8", errors="replace").strip() or f"git 退出码 {code}")
-        return code, output
+        return output
 
-    _, status = await git_output("status", "--porcelain", "-z", "--untracked-files=all")
-    entries = iter(status.decode("utf-8", errors="replace").rstrip("\0").split("\0")) if status else iter(())
-    files, untracked = [], []
-    for entry in entries:
-        flag, name = entry[:2], entry[3:]
-        files.append(name)
-        if "R" in flag or "C" in flag:
-            next(entries, None)  # Porcelain -z puts the previous path second.
-        if flag == "??":
-            untracked.append(name)
-    if not files:
-        return [], ""
-    options = ("--no-ext-diff", "--no-textconv")
-    head, _ = await git_output("rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1))
-    if head == 0:
-        _, diff = await git_output("diff", *options, "HEAD", "--")
-    else:
-        _, staged = await git_output("diff", *options, "--cached", "--")
-        _, unstaged = await git_output("diff", *options, "--")
-        diff = staged + unstaged
-    for name in untracked:
-        if len(diff) >= _DIFF_LIMIT:
-            break
-        _, addition = await git_output("diff", "--no-index", *options, "--", "/dev/null", name, allowed=(0, 1))
-        diff += addition
-    return list(dict.fromkeys(files)), diff[:_DIFF_LIMIT].decode("utf-8", errors="ignore")
+    async def tree(self):
+        # Enumerate with the real index so even force-added ignored files are
+        # included. Rebuild the temporary index so removed untracked files vanish.
+        files = await self.git("ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ".")
+        await self.git("read-tree", "--empty", env=self.env)
+        if files:
+            await self.git("update-index", "--add", "--remove", "-z", "--stdin", env=self.env, stdin=files)
+        return (await self.git("write-tree", env=self.env)).decode("ascii").strip()
+
+    async def changes(self, before):
+        after = await self.tree()
+        if before == after:
+            return [], ""
+        args = ("diff-tree", "--no-commit-id", "--no-renames", "--relative", "-r",
+                "--no-ext-diff", "--no-textconv")
+        paths = await self.git(*args, "--name-only", "-z", before, after, "--", ".", env=self.env)
+        diff = await self.git(*args, "-p", before, after, "--", ".", env=self.env, limit=_DIFF_LIMIT)
+        return [os.fsdecode(name) for name in paths.split(b"\0") if name], diff.decode("utf-8", errors="ignore")
+
+
+async def _real_pi(settings, node, workspace, instruction, trace):
+    command = _command(settings.get("PI_CLI_CMD", "pi"))
+    with TemporaryDirectory(prefix="flowplane-pi-") as temp:
+        snapshot = None
+        if git := shutil.which("git"):
+            code, repo, _ = await _capture(
+                [git, "rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--git-path", "objects"],
+                workspace, 15,
+            )
+            inside, _, objects = repo.partition(b"\n")
+            if code == 0 and inside.rstrip(b"\r") == b"true":
+                snapshot = _WorkspaceSnapshot(workspace, Path(temp), git, objects.rstrip(b"\r\n"))
+                before = await snapshot.tree()
+        try:
+            code, stdout, errors = await _capture(
+                [*command, "--print", "--no-session", *node.extra_args], workspace,
+                node.timeout_s, instruction.encode("utf-8"),
+            )
+        except _ProcessTimeout as exc:
+            trace.model_output = {"answer": exc.stdout.decode("utf-8", errors="replace"), "exit_code": exc.code,
+                                  "stderr": exc.stderr.decode("utf-8", errors="replace")}
+            raise TimeoutError(f"Pi 执行超过 {node.timeout_s} 秒，进程已终止。") from exc
+        result = dict(answer=stdout.decode("utf-8", errors="replace"), exit_code=code)
+        stderr = errors.decode("utf-8", errors="replace")
+        trace.model_output = {**result, "stderr": stderr}
+        if code:
+            raise PiExitError(f"Pi 退出码 {code}：{stderr.strip()}")
+        result["changed_files"], result["git_diff"] = await snapshot.changes(before) if snapshot else ([], "")
+        return result, stderr
 
 
 async def run_pi(registry, node, instruction, workspace, on_step):
@@ -123,23 +191,8 @@ async def run_pi(registry, node, instruction, workspace, on_step):
         if settings.get("WORKFLOW_MOCK_LLM") == "1" or settings.get("WORKFLOW_MOCK_PI") == "1":
             result, stderr = await MockPiRunner().run(instruction, workspace, node)
         else:
-            command = _command(settings.get("PI_CLI_CMD", "pi"))
-            try:
-                code, stdout, errors = await _capture(
-                    [*command, "--print", "--no-session", *node.extra_args], workspace,
-                    node.timeout_s, instruction.encode("utf-8"),
-                )
-            except _ProcessTimeout as exc:
-                trace.model_output = {"answer": exc.stdout.decode("utf-8", errors="replace"), "exit_code": exc.code,
-                                      "stderr": exc.stderr.decode("utf-8", errors="replace")}
-                raise TimeoutError(f"Pi 执行超过 {node.timeout_s} 秒，进程已终止。") from exc
-            stderr = errors.decode("utf-8", errors="replace")
-            result = dict(answer=stdout.decode("utf-8", errors="replace"), exit_code=code)
+            result, stderr = await _real_pi(settings, node, workspace, instruction, trace)
         trace.model_output = {**result, "stderr": stderr}
-        if result["exit_code"]:
-            raise PiExitError(f"Pi 退出码 {result['exit_code']}：{stderr.strip()}")
-        if "changed_files" not in result:
-            result["changed_files"], result["git_diff"] = await _git_changes(workspace)
         result["duration_ms"] = round((time.perf_counter() - started) * 1000)
         trace.model_output.update(result)
         return result

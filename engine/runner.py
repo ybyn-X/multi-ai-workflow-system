@@ -65,6 +65,7 @@ class Runner:
 
     def reload(self):
         candidate = Generation(self.root, self.saver)
+        self.journal.redactor = candidate.compiler.redact
         self.current = candidate
         self.generations[candidate.revision] = candidate
         return {"reloaded": sorted(candidate.graphs), "errors": []}
@@ -174,7 +175,7 @@ class Runner:
         await fork_checkpoint(self.saver, run_id, target, step["namespace"], request.checkpoint_id, overrides)
         origin = {"source_run_id": run_id, "resumed_from_checkpoint": request.checkpoint_id}
         run = self.journal.insert(target, source["workflow_id"], generation.revision, source["inputs"], {}, origin,
-                                  source=source["source"])
+                                  session_id=source["session_id"], source=source["source"])
         self._record(run["run_id"], event=("run_started", self.journal.summary(run)))
         return {**self._launch(run, generation, None), **origin}
 
@@ -184,13 +185,17 @@ class Runner:
         return self.detail(run_id)
 
     async def events(self, run_id, after=0):
+        legacy_tokens = {}
         if run_id is not None:
             self.detail(run_id)
+            legacy_tokens = self.journal.legacy_tokens(run_id)
         while True:
             signal = self.signal
             rows = self.journal.events(run_id, after)
             for row in rows:
                 after = row["id"]
+                if after in legacy_tokens:
+                    row["data"]["token"] = legacy_tokens[after]
                 yield row
             if rows:
                 continue
@@ -203,7 +208,7 @@ class Runner:
 
     async def panorama(self):
         cursor = self.journal.event_cursor()
-        recent = self.journal.list_runs(limit=50)
+        recent = self.journal.panorama_runs()
         node_fields = ("node_id", "workflow_id", "namespace", "checkpoint_id", "status", "error")
         for run in recent:
             latest = {(step["namespace"], step["node_id"]): step for step in self.checkpoints(run["run_id"])}

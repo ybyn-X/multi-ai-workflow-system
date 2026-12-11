@@ -15,6 +15,7 @@ def encode(value):
 
 class Journal:
     def __init__(self, path):
+        self.redactor = None
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -68,9 +69,14 @@ class Journal:
                              session_id, body["turn_index"], source))
         return body
 
-    @staticmethod
-    def _run(raw):
-        return {"session_id": None, "turn_index": 1, "source": "api", **json.loads(raw)}
+    def _evidence(self, raw):
+        record = json.loads(raw)
+        if self.redactor:
+            self.redactor.evidence(record)
+        return record
+
+    def _run(self, raw):
+        return {"session_id": None, "turn_index": 1, "source": "api", **self._evidence(raw)}
 
     def detail(self, run_id):
         row = self.db.execute("SELECT body FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -86,6 +92,15 @@ class Journal:
         args = (workflow_id,) if workflow_id else ()
         rows = self.db.execute(f"SELECT body FROM runs {where} ORDER BY created DESC, rowid DESC LIMIT ?",
                                (*args, limit))
+        return [self.summary(self._run(raw)) for (raw,) in rows]
+
+    def panorama_runs(self, limit=50):
+        rows = self.db.execute("""
+            SELECT body FROM runs
+            WHERE status IN ('running', 'waiting_approval') OR rowid IN
+                (SELECT rowid FROM runs ORDER BY created DESC, rowid DESC LIMIT ?)
+            ORDER BY created DESC, rowid DESC
+        """, (limit,))
         return [self.summary(self._run(raw)) for (raw,) in rows]
 
     @staticmethod
@@ -115,7 +130,11 @@ class Journal:
         """, (workflow_id, workflow_id, session_id, session_id, active))
         fields = ("session_id", "workflow_id", "title", "source", "created_at", "updated_at",
                   "turn_count", "latest_status", "has_error")
-        return [{**dict(zip(fields, row)), "has_error": bool(row[-1])} for row in rows]
+        sessions = [{**dict(zip(fields, row)), "has_error": bool(row[-1])} for row in rows]
+        if self.redactor:
+            for session in sessions:
+                session["title"] = self.redactor(session["title"])
+        return sessions
 
     def session(self, session_id):
         sessions = self.sessions(session_id=session_id)
@@ -154,7 +173,36 @@ class Journal:
         where = "AND run=?" if run_id is not None else ""
         args = (after,) if run_id is None else (after, run_id)
         rows = self.db.execute(f"SELECT id,type,data FROM events WHERE id>? {where} ORDER BY id LIMIT 256", args)
-        return [dict(id=i, type=kind, data=json.loads(data)) for i, kind, data in rows]
+        return [dict(id=i, type=kind, data=self._evidence(data)) for i, kind, data in rows]
+
+    def legacy_tokens(self, run_id):
+        """Reassemble v1 token boundaries before applying today's credential mask.
+
+        V1 did not emit run_started or redact streamed fragments. Start at the
+        first token even for an SSE reconnect in the middle of a credential.
+        """
+        if not self.redactor or not self.redactor.secrets or self.db.execute(
+            "SELECT 1 FROM events WHERE run=? AND type='run_started' LIMIT 1", (run_id,)
+        ).fetchone():
+            return {}
+        tokens, streams, last_ids = {}, {}, {}
+        for event_id, raw in self.db.execute(
+            "SELECT id,data FROM events WHERE run=? AND type='node_token' ORDER BY id", (run_id,)
+        ):
+            payload = json.loads(raw)
+            key = payload.get("namespace"), payload.get("node_id")
+            if key not in streams:
+                pieces = []
+                streams[key] = self.redactor.tokens(pieces.append), pieces
+            feed, pieces = streams[key]
+            feed(payload["token"])
+            tokens[event_id] = "".join(pieces)
+            pieces.clear()
+            last_ids[key] = event_id
+        for key, (feed, pieces) in streams.items():
+            feed(final=True)
+            tokens[last_ids[key]] += "".join(pieces)
+        return tokens
 
     def event_cursor(self):
         return self.db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
@@ -162,16 +210,16 @@ class Journal:
     def traces(self, run_id, checkpoint_id, node_id):
         rows = self.db.execute("""SELECT body FROM node_steps WHERE run=? AND checkpoint=? AND node=?
                                   ORDER BY step_index""", (run_id, checkpoint_id, node_id))
-        return [json.loads(raw) for (raw,) in rows]
+        return [self._evidence(raw) for (raw,) in rows]
 
     def checkpoints(self, run_id):
         self.detail(run_id)
         rows = self.db.execute("SELECT body FROM steps WHERE run=? ORDER BY rowid", (run_id,))
-        return [json.loads(raw) for (raw,) in rows]
+        return [self._evidence(raw) for (raw,) in rows]
 
     def checkpoint(self, run_id, checkpoint_id, node_id=None):
         row = self.db.execute("""SELECT body FROM steps WHERE run=? AND checkpoint=? AND (? IS NULL OR node=?)
                                  ORDER BY rowid""", (run_id, checkpoint_id, node_id, node_id)).fetchone()
         if row is None:
             raise KeyError("Unknown checkpoint for this run")
-        return json.loads(row[0])
+        return self._evidence(row[0])
